@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseM3u, mergeRefreshedPlaylist } = require('../utils/m3uPlaylist');
+const { parseM3u, mergeRefreshedPlaylist, applyDeletedCategories } = require('../utils/m3uPlaylist');
+const { inferStreamType } = require('../utils/liveTvStreams');
 
 test('parses standard M3U fields and keeps categories, logos, language, and alternative sources', () => {
     const input = [
@@ -52,4 +53,43 @@ test('keeps manual channel settings through refresh when a unique channel URL ch
     assert.equal(merged.channels[0].categoryId, 'custom-news');
     assert.equal(merged.channels[0].sources[0].url, 'https://new.example/news.ts');
     assert.equal(merged.channels[0].missingFromPlaylist, false);
+});
+
+test('detects HLS and MPEG-TS from response metadata when provider URLs have no extension', () => {
+    assert.equal(inferStreamType('http://stream.example/channel/123', 'video/mp2t'), 'mpegts');
+    assert.equal(inferStreamType('https://stream.example/channel/123', 'application/vnd.apple.mpegurl'), 'hls');
+    assert.equal(inferStreamType('https://stream.example/channel/123', 'application/octet-stream', Uint8Array.from([0x47, 0x00, 0x00])), 'mpegts');
+    assert.equal(inferStreamType('https://stream.example/movie.mp4', 'video/mp4'), 'native');
+});
+
+test('reuses the saved Uncategorized category when deleted playlist groups are remapped', () => {
+    const parsed = parseM3u([
+        '#EXTM3U',
+        '#EXTINF:-1 group-title="Sports",Sports One',
+        'https://stream.example/sports',
+        '#EXTINF:-1 group-title="Uncategorized",Unknown One',
+        'https://stream.example/unknown'
+    ].join('\n'), 'playlist-one');
+    const deletedId = parsed.categories.find(category => category.name === 'Sports').id;
+    const savedFallback = { id: 'custom-fallback-id', name: 'Uncategorized', visible: true, order: 4, custom: true };
+
+    applyDeletedCategories(parsed, [deletedId], [savedFallback]);
+
+    assert.equal(parsed.categories.filter(category => category.name === 'Uncategorized').length, 1);
+    assert.equal(parsed.categories.some(category => category.id === deletedId), false);
+    assert.equal(parsed.channels.every(channel => channel.categoryId === savedFallback.id), true);
+});
+
+test('preserves renamed categories and manual channel moves when a playlist is refreshed', () => {
+    const original = parseM3u('#EXTM3U\n#EXTINF:-1 tvg-id="news.one" group-title="News",News One\nhttps://stream.example/news-old', 'playlist-one');
+    const manuallyMovedCategoryId = 'custom-sports-category';
+    original.categories[0] = { ...original.categories[0], name: 'News Channels', sourceName: '' };
+    original.channels[0] = { ...original.channels[0], categoryId: manuallyMovedCategoryId, displayName: 'My News Name', order: 7 };
+
+    const refreshed = parseM3u('#EXTM3U\n#EXTINF:-1 tvg-id="news.one" group-title="News",News One\nhttps://stream.example/news-new', 'playlist-one');
+    const merged = mergeRefreshedPlaylist(original, refreshed);
+
+    assert.equal(merged.channels[0].categoryId, manuallyMovedCategoryId);
+    assert.equal(merged.channels[0].displayName, 'My News Name');
+    assert.equal(merged.channels[0].order, 7);
 });

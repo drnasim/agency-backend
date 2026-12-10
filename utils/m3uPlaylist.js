@@ -83,6 +83,32 @@ const parseM3u = (input, playlistId) => {
     return { channels, categories: groups };
 };
 
+const applyDeletedCategories = (parsed, deletedIds = [], existingCategories = []) => {
+    const deleted = new Set(deletedIds);
+    const uncategorizedName = 'uncategorized';
+    const existingFallback = existingCategories.find(category => String(category.name || '').trim().toLowerCase() === uncategorizedName);
+    const sourceFallback = parsed.categories.find(category => String(category.name || '').trim().toLowerCase() === uncategorizedName);
+    const movedCategoryIds = new Set();
+    const needsFallback = parsed.categories.some(category => deleted.has(category.id) || String(category.name || '').trim().toLowerCase() === uncategorizedName);
+    if (!needsFallback) return parsed;
+
+    const fallback = existingFallback || sourceFallback || {
+        id: makeId('live-tv-uncategorized'), name: 'Uncategorized', visible: true, order: parsed.categories.length
+    };
+    parsed.categories = parsed.categories.filter(category => {
+        if (deleted.has(category.id) || String(category.name || '').trim().toLowerCase() === uncategorizedName) {
+            movedCategoryIds.add(category.id);
+            return false;
+        }
+        return true;
+    });
+    parsed.categories.push({ ...fallback, order: parsed.categories.length });
+    parsed.channels = parsed.channels.map(channel => deleted.has(channel.categoryId) || movedCategoryIds.has(channel.categoryId)
+        ? { ...channel, categoryId: fallback.id }
+        : channel);
+    return parsed;
+};
+
 const safeLogo = (value) => {
     try { const url = new URL(String(value || '')); return ['http:', 'https:'].includes(url.protocol) ? url.toString() : ''; } catch { return ''; }
 };
@@ -122,4 +148,4 @@ const mergeRefreshedPlaylist = (previous, parsed) => {
     return { categories, channels: [...channels, ...missingChannels] };
 };
 
-module.exports = { parseM3u, makeId, safeLogo, mergeRefreshedPlaylist };
+module.exports = { parseM3u, makeId, safeLogo, mergeRefreshedPlaylist, applyDeletedCategories };

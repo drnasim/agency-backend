@@ -1,11 +1,13 @@
 const express = require('express');
-const { Readable } = require('stream');
+const { Readable, Transform } = require('stream');
+const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
 const Settings = require('../models/Settings');
 const { authenticate } = require('../middleware/authenticate');
-const { parseM3u, makeId, mergeRefreshedPlaylist } = require('../utils/m3uPlaylist');
+const { parseM3u, makeId, mergeRefreshedPlaylist, applyDeletedCategories } = require('../utils/m3uPlaylist');
+const { inferStreamType } = require('../utils/liveTvStreams');
 
 const router = express.Router();
 
@@ -43,19 +45,9 @@ const publicM3uConfig = (config) => ({
     }))
   }))
 });
-const applyDeletedCategories = (parsed, deletedIds = []) => {
-  const deleted = new Set(deletedIds);
-  if (!deleted.size) return parsed;
-  const uncategorizedId = makeId('live-tv-uncategorized');
-  let fallback = parsed.categories.find(category => category.id === uncategorizedId || category.name.toLowerCase() === 'uncategorized');
-  if (!fallback) { fallback = { id: uncategorizedId, name: 'Uncategorized', visible: true, order: parsed.categories.length }; parsed.categories.push(fallback); }
-  parsed.channels = parsed.channels.map(channel => deleted.has(channel.categoryId) ? { ...channel, categoryId: fallback.id } : channel);
-  parsed.categories = parsed.categories.filter(category => !deleted.has(category.id));
-  return parsed;
-};
 const fetchM3uUrl = async (value) => {
   let url = new URL(String(value || ''));
-  if (url.protocol !== 'https:' || url.username || url.password || !url.hostname || /(^|\.)(localhost|local|internal)$/i.test(url.hostname)) throw new Error('Use a public HTTPS playlist URL without embedded login credentials.');
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !url.hostname || /(^|\.)(localhost|local|internal)$/i.test(url.hostname)) throw new Error('Use a public HTTP or HTTPS playlist URL without embedded login credentials.');
   let response;
   for (let redirects = 0; redirects <= 3; redirects += 1) {
     await assertPublicHost(url);
@@ -64,7 +56,7 @@ const fetchM3uUrl = async (value) => {
     const location = response.headers.get('location');
     if (!location || redirects === 3) throw new Error('Playlist URL redirected too many times.');
     url = new URL(location, url);
-    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Playlist redirects must use public HTTPS without login credentials.');
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Playlist redirects must use public HTTP or HTTPS without login credentials.');
   }
   if (!response.ok) throw new Error(`Playlist request failed (${response.status}).`);
   const text = await response.text();
@@ -112,6 +104,53 @@ const assertPublicHost = async (url) => {
   const addresses = net.isIP(url.hostname) ? [{ address: url.hostname }] : await dns.lookup(url.hostname, { all: true, verbatim: true });
   if (!addresses.length || addresses.some(item => !isPublicAddress(item.address))) throw new Error('Private stream hosts are blocked.');
 };
+const fetchPublicResponse = async (initialUrl, headers, timeoutMs = 12000, maxRedirects = 4, onController = () => {}) => {
+  let url = initialUrl instanceof URL ? initialUrl : new URL(initialUrl);
+  let controller;
+  let response;
+  for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
+    await assertPublicHost(url);
+    controller = new AbortController();
+    onController(controller);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      response = await fetch(url, { headers, redirect: 'manual', signal: controller.signal });
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (response.status < 300 || response.status >= 400) return { response, url, controller };
+    const location = response.headers.get('location');
+    await response.body?.cancel().catch(() => {});
+    controller.abort();
+    if (!location || redirects === maxRedirects) throw new Error('Stream redirected too many times.');
+    url = new URL(location, url);
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('Unsafe stream redirect.');
+  }
+  throw new Error('Stream redirected too many times.');
+};
+const detectSourceStreamType = async (sourceUrl) => {
+  const url = new URL(sourceUrl);
+  const pathType = inferStreamType(url);
+  if (pathType !== 'native') return pathType;
+  let bodyReader;
+  let controller;
+  try {
+    const result = await fetchPublicResponse(url, { Accept: '*/*', Range: 'bytes=0-1023', 'User-Agent': 'Mozilla/5.0' }, 8000, 3);
+    controller = result.controller;
+    let streamType = inferStreamType(url, result.response.headers.get('content-type'));
+    if (streamType === 'native' && result.response.body) {
+      bodyReader = result.response.body.getReader();
+      const first = await bodyReader.read();
+      streamType = inferStreamType(url, result.response.headers.get('content-type'), first.value);
+    }
+    return streamType;
+  } catch {
+    return 'native';
+  } finally {
+    await bodyReader?.cancel().catch(() => {});
+    controller?.abort();
+  }
+};
 const rewritePlaylistForProxy = (body, baseUrl) => body.split(/\r?\n/).map(line => {
   const trimmed = line.trim();
   if (!trimmed) return line;
@@ -134,7 +173,7 @@ router.post('/playlists/import', authenticate, requireLiveTvManager, express.tex
     const parsed = parseM3u(raw, id);
     if (!parsed.channels.length) return res.status(400).json({ error: 'No playable channel entries were found in this M3U file.' });
     const config = await loadM3uSettings();
-    applyDeletedCategories(parsed, config.deletedCategoryIds);
+    applyDeletedCategories(parsed, config.deletedCategoryIds, config.categories);
     const playlist = { id, name, sourceType: 'file', raw, status: 'working', error: '', updatedAt: new Date().toISOString(), ...parsed };
     config.playlists = [...(config.playlists || []), playlist];
     config.categories = mergeCategories(config.categories, parsed.categories);
@@ -151,7 +190,7 @@ router.post('/playlists/url', authenticate, requireLiveTvManager, async (req, re
     const parsed = parseM3u(raw, id);
     if (!parsed.channels.length) return res.status(400).json({ error: 'No playable channel entries were found at this URL.' });
     const config = await loadM3uSettings();
-    applyDeletedCategories(parsed, config.deletedCategoryIds);
+    applyDeletedCategories(parsed, config.deletedCategoryIds, config.categories);
     config.playlists = [...(config.playlists || []), { id, name, sourceType: 'url', sourceUrl: url, raw, status: 'working', error: '', updatedAt: new Date().toISOString(), ...parsed }];
     config.categories = mergeCategories(config.categories, parsed.categories);
     await saveM3uSettings(config);
@@ -171,7 +210,7 @@ router.post('/playlists/:id/refresh', authenticate, requireLiveTvManager, async 
     const playlist = config.playlists.find(item => item.id === req.params.id);
     if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
     const raw = playlist.sourceType === 'url' ? await fetchM3uUrl(playlist.sourceUrl) : playlist.raw;
-    const parsed = applyDeletedCategories(parseM3u(raw, playlist.id), config.deletedCategoryIds);
+    const parsed = applyDeletedCategories(parseM3u(raw, playlist.id), config.deletedCategoryIds, config.categories);
     if (!parsed.channels.length) throw new Error('No playable channel entries were found. The last good playlist was kept.');
     const merged = mergeRefreshedPlaylist(playlist, parsed);
     Object.assign(playlist, merged, { raw, status: 'working', error: '', updatedAt: new Date().toISOString() });
@@ -231,38 +270,59 @@ router.get('/playlists/:playlistId/channels/:channelId/sources/:sourceId', authe
     if (!source || channel?.enabled === false || channel?.visible === false || category?.visible === false) return res.status(404).json({ error: 'Channel source is no longer available.' });
     // Source URLs remain server-side; this endpoint is the only route used to resolve one for playback.
     const sourceUrl = new URL(source.url);
-    const streamType = /(?:\.m3u8?|\/hls\/?$)/i.test(sourceUrl.pathname) ? 'hls' : (/(?:\.ts|\/ts)$/i.test(sourceUrl.pathname) ? 'mpegts' : 'native');
+    const streamType = await detectSourceStreamType(sourceUrl);
     return res.json({ url: `/api/live-tv/stream?token=${encryptStreamTarget(source.url)}`, streamType });
   } catch { return res.status(500).json({ error: 'Unable to load channel source.' }); }
 });
 router.get('/stream', async (req, res) => {
+  const startedAt = Date.now();
+  let upstreamController;
+  let response;
+  let bytesSent = 0;
+  const abortUpstreamOnDisconnect = () => {
+    if (!res.writableEnded) upstreamController?.abort();
+  };
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Length, Content-Range',
+    'Cache-Control': 'no-store'
+  });
+  res.once('close', abortUpstreamOnDisconnect);
   try {
     const target = decryptStreamTarget(req.query.token);
-    await assertPublicHost(target);
     const headers = { Accept: req.get('Accept') || '*/*', 'User-Agent': req.get('User-Agent') || 'Mozilla/5.0' };
     if (req.get('Range')) headers.Range = req.get('Range');
-    let response;
-    let fetchTarget = target;
-    for (let redirects = 0; redirects <= 4; redirects += 1) {
-      await assertPublicHost(fetchTarget);
-      response = await fetch(fetchTarget, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) });
-      if (response.status < 300 || response.status >= 400) break;
-      const location = response.headers.get('location');
-      if (!location || redirects === 4) throw new Error('Stream redirected too many times.');
-      fetchTarget = new URL(location, fetchTarget);
-      if (!['https:', 'http:'].includes(fetchTarget.protocol) || fetchTarget.username || fetchTarget.password) throw new Error('Unsafe stream redirect.');
-    }
+    const fetched = await fetchPublicResponse(target, headers, 20000, 4, controller => { upstreamController = controller; });
+    response = fetched.response;
+    upstreamController = fetched.controller;
+    const fetchTarget = fetched.url;
     const contentType = response.headers.get('content-type') || '';
+    const isHlsPlaylist = /mpegurl/i.test(contentType) || target.pathname.toLowerCase().endsWith('.m3u8');
     res.status(response.status);
-    for (const header of ['accept-ranges','content-range','content-type']) { const value = response.headers.get(header); if (value) res.set(header, value); }
-    res.set('Access-Control-Allow-Origin', '*');
-    if (/mpegurl/i.test(contentType) || target.pathname.toLowerCase().endsWith('.m3u8')) {
-      const body = await response.text();
+    for (const header of ['accept-ranges','content-length','content-range','content-type','etag','last-modified']) {
+      if (isHlsPlaylist && header === 'content-length') continue;
+      const value = response.headers.get(header);
+      if (value) res.set(header, value);
+    }
+    if (isHlsPlaylist) {
+      const textTimeout = setTimeout(() => upstreamController?.abort(), 15000);
+      let body;
+      try { body = await response.text(); }
+      finally { clearTimeout(textTimeout); }
       return res.set('Content-Type', 'application/vnd.apple.mpegurl').send(rewritePlaylistForProxy(body, fetchTarget));
     }
     if (!response.body) return res.send(Buffer.from(await response.arrayBuffer()));
-    return Readable.fromWeb(response.body).pipe(res);
-  } catch (error) { return res.status(502).send(error.message || 'Channel stream is unavailable.'); }
+    const meter = new Transform({ transform(chunk, _encoding, callback) { bytesSent += chunk.length; callback(null, chunk); } });
+    await pipeline(Readable.fromWeb(response.body), meter, res);
+  } catch (error) {
+    const timeout = error.name === 'AbortError' || error.name === 'TimeoutError';
+    console.warn('Live TV stream proxy failed', JSON.stringify({ status: response?.status || 0, error: error.name || 'Error', code: error.cause?.code || error.code || '', elapsedMs: Date.now() - startedAt, bytesSent }));
+    if (res.headersSent) res.destroy();
+    else res.status(timeout ? 504 : 502).send(timeout ? 'The stream provider did not respond in time.' : 'The stream provider connection failed. Retry or select another source.');
+  } finally {
+    res.removeListener('close', abortUpstreamOnDisconnect);
+    upstreamController?.abort();
+  }
 });
 
 const TEXT_CONTENT_TYPES = [
