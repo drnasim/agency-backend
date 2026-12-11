@@ -6,7 +6,7 @@ const dns = require('dns').promises;
 const net = require('net');
 const Settings = require('../models/Settings');
 const { authenticate } = require('../middleware/authenticate');
-const { parseM3u, makeId, mergeRefreshedPlaylist, applyDeletedCategories } = require('../utils/m3uPlaylist');
+const { parseM3u, makeId, mergeRefreshedPlaylist, applyDeletedCategories, publicM3uConfig } = require('../utils/m3uPlaylist');
 const { inferStreamType } = require('../utils/liveTvStreams');
 
 const router = express.Router();
@@ -33,18 +33,6 @@ const loadM3uSettings = async () => {
 const saveM3uSettings = async (config) => {
   await Settings.findOneAndUpdate({ type: M3U_SETTINGS_TYPE }, { $set: { payments: [config] } }, { upsert: true, setDefaultsOnInsert: true });
 };
-const publicM3uConfig = (config) => ({
-  categories: (config.categories || []).map(({ id, name, visible, order }) => ({ id, name, visible, order })),
-  playlists: (config.playlists || []).map(playlist => ({
-    id: playlist.id, name: playlist.name, status: playlist.status || 'working', error: playlist.error || '',
-    channelCount: (playlist.channels || []).length,
-    channels: (playlist.channels || []).map(({ id, name, displayName, tvgId, tvgName, logo, categoryId, language, enabled, visible, order, missingFromPlaylist, sources }) => ({
-      id, name, displayName, tvgId, tvgName, logo, categoryId, language, enabled, visible, order, missingFromPlaylist,
-      sourceCount: (sources || []).length,
-      sourceIds: (sources || []).map(source => source.id)
-    }))
-  }))
-});
 const fetchM3uUrl = async (value) => {
   let url = new URL(String(value || ''));
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !url.hostname || /(^|\.)(localhost|local|internal)$/i.test(url.hostname)) throw new Error('Use a public HTTP or HTTPS playlist URL without embedded login credentials.');

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseM3u, mergeRefreshedPlaylist, applyDeletedCategories } = require('../utils/m3uPlaylist');
+const { parseM3u, mergeRefreshedPlaylist, applyDeletedCategories, publicM3uConfig } = require('../utils/m3uPlaylist');
 const { inferStreamType } = require('../utils/liveTvStreams');
 
 test('parses standard M3U fields and keeps categories, logos, language, and alternative sources', () => {
@@ -22,6 +22,50 @@ test('parses standard M3U fields and keeps categories, logos, language, and alte
     assert.equal(parsed.channels[0].sources.length, 2);
     assert.equal(parsed.categories.find(category => category.id === parsed.channels[0].categoryId).name, 'News, World');
     assert.equal(parsed.categories.find(category => category.id === parsed.channels[1].categoryId).name, 'Uncategorized');
+});
+
+test('classifies mixed M3U content from its type metadata and original group titles', () => {
+    const input = [
+        '#EXTM3U',
+        '#EXTINF:-1 group-title="World News",World News',
+        'https://stream.example/news.m3u8',
+        '#EXTINF:-1 group-title="Hindi Movies",City Lights',
+        'https://stream.example/movie.mp4',
+        '#EXTINF:-1 tvg-type="series" group-title="OTT Hindi",River Stories',
+        'https://stream.example/series.mp4',
+        '#EXTINF:-1 tvg-type="tvshow" group-title="Entertainment",Quiz Night',
+        'https://stream.example/show.mp4',
+        '#EXTINF:-1 tvg-type="series" group-title="TV Shows",Final Contest',
+        'https://stream.example/tv-series.mp4',
+        '#EXTINF:-1 group-title="FM Radio",Radio One',
+        'https://stream.example/radio.mp3',
+        '#EXTINF:-1 tvg-type="documentary" group-title="Documentary",Wild Earth',
+        'https://stream.example/documentary.mp4',
+        '#EXTINF:-1 group-title="Anime",Space Friends',
+        'https://stream.example/anime.mp4'
+    ].join('\n');
+
+    const parsed = parseM3u(input, 'mixed-content');
+    assert.deepEqual(parsed.channels.map(channel => [channel.name, channel.contentType]), [
+        ['World News', 'channels'],
+        ['City Lights', 'movies'],
+        ['River Stories', 'web-series'],
+        ['Quiz Night', 'tv-shows'],
+        ['Final Contest', 'tv-shows'],
+        ['Radio One', 'fm-radio'],
+        ['Wild Earth', 'other-documentary'],
+        ['Space Friends', 'other-anime']
+    ]);
+    assert.equal(parsed.channels[1].sourceGroup, 'Hindi Movies');
+    assert.equal(parsed.channels[6].sourceGroup, 'Documentary');
+
+    const legacyChannel = { ...parsed.channels[0], sourceGroup: 'TV Shows', contentType: undefined, categoryId: 'renamed-category' };
+    const catalog = publicM3uConfig({
+        categories: [{ id: 'renamed-category', name: 'My Shows', visible: true, order: 0 }],
+        playlists: [{ id: 'mixed-content', name: 'Mixed', channels: [legacyChannel] }]
+    });
+    assert.equal(catalog.playlists[0].channels[0].sourceGroup, 'TV Shows');
+    assert.equal(catalog.playlists[0].channels[0].contentType, 'tv-shows');
 });
 
 test('does not merge same-name channels without a provider identifier and rejects credentialed source URLs', () => {

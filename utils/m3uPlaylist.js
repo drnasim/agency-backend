@@ -28,6 +28,71 @@ const inferLanguage = (value) => {
     return languages.find(([, pattern]) => pattern.test(String(value || '')))?.[0] || '';
 };
 
+const normalizeContentLabel = value => String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+const inferKnownContentType = value => {
+    const label = normalizeContentLabel(value);
+    if (/\b(?:fm|am)?\s*radio(?:\s+station)?s?\b/.test(label)) return 'fm-radio';
+    if (/\b(?:web\s+series|web\s+shows?|ott\s+series|series)\b/.test(label)) return 'web-series';
+    if (/\b(?:movies?|films?|cinema|vod)\b/.test(label)) return 'movies';
+    if (/\b(?:tv|television)\s+shows?\b|\b(?:reality|talk|game)\s+shows?\b|\b(?:tvshow|show|episode)s?\b/.test(label)) return 'tv-shows';
+    return '';
+};
+
+const classifyPlaylistContent = (typeHint, group, name) => {
+    const explicit = normalizeContentLabel(typeHint);
+    const groupLabel = normalizeContentLabel(group);
+    if (explicit === 'other') return 'other';
+    if (/^(?:live|live tv|tv|television|channel|channels|linear|linear tv)$/.test(explicit)) return 'channels';
+    const explicitType = inferKnownContentType(explicit);
+    const groupType = inferKnownContentType(groupLabel);
+    if (explicitType && !(groupType === 'tv-shows' && /^(?:tv )?series$/.test(explicit))) return explicitType;
+    if (groupType) return groupType;
+    if (explicit) {
+        const slug = explicit.replace(/\s+/g, '-').slice(0, 48);
+        return slug ? `other-${slug}` : 'other';
+    }
+
+    if (/\b(?:documentaries|documentary|anime|cartoons?|music videos?)\b/.test(groupLabel)) {
+        const slug = groupLabel.match(/\b(?:documentaries|documentary|anime|cartoons?|music videos?)\b/)?.[0] || 'other';
+        return `other-${slug.replace(/\s+/g, '-')}`;
+    }
+
+    // Names are a fallback for uncategorized entries where no useful group-title exists.
+    if (!groupLabel || groupLabel === 'uncategorized') {
+        const nameType = inferKnownContentType(name);
+        if (nameType) return nameType;
+    }
+    return 'channels';
+};
+
+const publicM3uConfig = config => {
+    const categoryNameById = new Map((config.categories || []).map(category => [category.id, category.name]));
+    return {
+        categories: (config.categories || []).map(({ id, name, visible, order }) => ({ id, name, visible, order })),
+        playlists: (config.playlists || []).map(playlist => ({
+            id: playlist.id, name: playlist.name, status: playlist.status || 'working', error: playlist.error || '',
+            channelCount: (playlist.channels || []).length,
+            channels: (playlist.channels || []).map(channel => {
+                const sourceGroup = channel.sourceGroup || categoryNameById.get(channel.categoryId) || 'Uncategorized';
+                return {
+                    id: channel.id, name: channel.name, displayName: channel.displayName, tvgId: channel.tvgId, tvgName: channel.tvgName,
+                    logo: channel.logo, categoryId: channel.categoryId, sourceGroup,
+                    contentType: channel.contentType || classifyPlaylistContent('', sourceGroup, channel.name),
+                    language: channel.language, enabled: channel.enabled, visible: channel.visible, order: channel.order, missingFromPlaylist: channel.missingFromPlaylist,
+                    sourceCount: (channel.sources || []).length,
+                    sourceIds: (channel.sources || []).map(source => source.id)
+                };
+            })
+        }))
+    };
+};
+
 const parseM3u = (input, playlistId) => {
     const text = String(input || '').replace(/^\uFEFF/, '');
     if (!text.trimStart().startsWith('#EXTM3U')) throw new Error('This file is not a valid M3U playlist.');
@@ -43,7 +108,7 @@ const parseM3u = (input, playlistId) => {
             const attrs = parseAttributes(comma < 0 ? line : line.slice(0, comma));
             const name = (comma < 0 ? attrs['tvg-name'] : line.slice(comma + 1)).trim() || attrs['tvg-name'] || 'Untitled channel';
             const language = String(attrs['tvg-language'] || attrs['audio-track'] || '').trim().slice(0, 80) || inferLanguage(name);
-            current = { name: name.slice(0, 200), tvgId: String(attrs['tvg-id'] || '').slice(0, 200), tvgName: String(attrs['tvg-name'] || '').slice(0, 200), logo: safeLogo(attrs['tvg-logo']), group: String(attrs['group-title'] || '').trim().slice(0, 120) || 'Uncategorized', language, url: '', attrs };
+            current = { name: name.slice(0, 200), tvgId: String(attrs['tvg-id'] || '').slice(0, 200), tvgName: String(attrs['tvg-name'] || '').slice(0, 200), logo: safeLogo(attrs['tvg-logo']), group: String(attrs['group-title'] || '').trim().slice(0, 120) || 'Uncategorized', language, contentTypeHint: attrs['tvg-type'] || attrs['content-type'] || attrs['media-type'] || '', url: '', attrs };
         } else if (line.startsWith('#EXTGRP:') && current) {
             current.group = line.slice(8).trim().slice(0, 120) || 'Uncategorized';
         } else if (line.startsWith('#EXTVLCOPT:audio-track=') && current && !current.language) {
@@ -60,7 +125,7 @@ const parseM3u = (input, playlistId) => {
                 const id = makeId(`${playlistId}|${identity}`);
                 let channel = channels.find(item => item.id === id);
                 if (!channel) {
-                    channel = { id, name: current.name, displayName: current.name, tvgId: current.tvgId, tvgName: current.tvgName, logo: current.logo, categoryId: '', sourceGroup: current.group, language: current.language, enabled: true, visible: true, order: channels.length, sources: [] };
+                    channel = { id, name: current.name, displayName: current.name, tvgId: current.tvgId, tvgName: current.tvgName, logo: current.logo, categoryId: '', sourceGroup: current.group, contentType: classifyPlaylistContent(current.contentTypeHint, current.group, current.name), language: current.language, enabled: true, visible: true, order: channels.length, sources: [] };
                     channels.push(channel);
                 }
                 if (!channel.sources.some(source => source.url === current.url)) channel.sources.push({ id: makeId(`${id}|${current.url}`), url: current.url });
@@ -140,7 +205,7 @@ const mergeRefreshedPlaylist = (previous, parsed) => {
         }
         if (!old) return { ...channel, categoryId: categoryMap.get(channel.categoryId), missingFromPlaylist: false };
         matchedOldIds.add(old.id);
-        return { ...channel, ...old, id: old.id, sources: channel.sources, name: channel.name, sourceGroup: channel.sourceGroup, categoryId: old.categoryId || categoryMap.get(channel.categoryId), missingFromPlaylist: false };
+        return { ...channel, ...old, id: old.id, sources: channel.sources, name: channel.name, sourceGroup: channel.sourceGroup, contentType: channel.contentType, categoryId: old.categoryId || categoryMap.get(channel.categoryId), missingFromPlaylist: false };
     });
     const missingChannels = (previous?.channels || []).filter(channel => !matchedOldIds.has(channel.id)).map(channel => ({ ...channel, missingFromPlaylist: true }));
     const missingCategoryIds = new Set(missingChannels.map(channel => channel.categoryId));
@@ -148,4 +213,4 @@ const mergeRefreshedPlaylist = (previous, parsed) => {
     return { categories, channels: [...channels, ...missingChannels] };
 };
 
-module.exports = { parseM3u, makeId, safeLogo, mergeRefreshedPlaylist, applyDeletedCategories };
+module.exports = { parseM3u, makeId, safeLogo, mergeRefreshedPlaylist, applyDeletedCategories, classifyPlaylistContent, publicM3uConfig };
