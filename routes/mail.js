@@ -17,7 +17,7 @@ const User = require('../models/User');
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
-const PUBLIC_BACKEND_URL = 'https://agency-backend-geae.onrender.com';
+const PUBLIC_BACKEND_URL = 'https://agency-backend-production-55bd.up.railway.app';
 const PUBLIC_UNSUBSCRIBE_BASE_URL = 'https://fortivusgroupllc.com';
 
 const getPublicBackendUrl = () => {
